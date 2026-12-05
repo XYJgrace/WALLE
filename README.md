@@ -6,8 +6,9 @@ Using ROS2 Jazzy Docker Image given in class. Code written and tested by Grace X
 _________
 Locate the following 2 files in ucsd_robocar_nav2_pkg/ucsd_robocar_nav2_pkg/:  
 **field_grid_mapper.py** 
-- subscribes to IMU topic /oak/imu/data and YOLO detections on topic /walle/detections. 
-- integrates estimated postion and updates the grid. saves grid as CSV and JSON when Ctrl+C.
+- subscribes to measured `nav_msgs/msg/Odometry` on `/odom` and YOLO detections on `/walle/detections`.
+- uses measurement timestamps to associate detections with nearby robot poses; saves CSV and JSON on Ctrl+C.
+- does not infer forward motion from the IMU or a constant speed.
 
 **oak_yolo_publisher.py** 
 - launches the camera with YOLO model  
@@ -58,7 +59,20 @@ ros2 topic echo /walle/detections --once
 ```
 This terminal launches the oak_yolo_publisher.py and publishes the IMU and detection data from the Oak D Lite camera. 
 
-## Terminal 3 (Not tested yet!)
+## Terminal 3 — Field mapper (hardware validation required)
+First start a measured odometry source and verify its topic:
+
+```
+ros2 topic echo /odom --once
+```
+
+It must publish `nav_msgs/msg/Odometry` with a nonempty fixed `header.frame_id`,
+a valid orientation, and measurement timestamps using the same ROS clock as the camera.
+DonkeyCar `manage.py drive` and the camera publisher alone do **not** provide this topic.
+The VESC ROS stack has a `vesc_to_odom_node` (see `ucsd_robocar_actuator2_pkg/launch/vesc_odom.launch.py`);
+configure and verify the appropriate source for your hardware before running the mapper.
+If odometry is absent or stale, detections are skipped instead of inventing movement.
+
 ### Directions for running
 ```
 cd /home/projects/ros2_ws
@@ -67,23 +81,70 @@ source_ros2
 
 ros2 run ucsd_robocar_nav2_pkg field_grid_mapper \
   --ros-args \
-  -p imu_topic:=/oak/imu/data \
+  -p odom_topic:=/odom \
   -p detection_topic:=/walle/detections \
-  -p speed_mps:=0.5 \
+  -p mapping_mode:=observations \
   -p cell_size:=1.0 \
-  -p confidence_threshold:=0.60 \
-  -p gyro_axis:=z
+  -p confidence_threshold:=0.60
 ```
-Expect:
-WALLE Field Grid Mapper started
-Odometry topic: /odom
-Detection topic: /oak/nn/detections
-Initial position: (0, 0)
+`observations` is compatible with the current `oak_yolo_publisher.py` and its
+`vision_msgs/msg/Detection2DArray` output. **A cell describes where the robot saw
+an object; it does not locate the object itself.** 2D boxes alone contain no
+metric distance. The JSON explicitly records these semantics.
+The current camera publisher timestamps messages at host publication time,
+not hardware capture time; camera/USB processing latency therefore remains
+part of the observation-position error. A capture-stamped publisher is needed
+for more accurate alignment while moving.
 
-Output saved in:
-~/walle_output/
-    field_condition_map.csv
-    field_condition_map.json
+For actual object locations, a separate depth/spatial detector must publish
+`vision_msgs/msg/Detection3DArray` with measured box centers in meters, stamped
+at capture time. The current publisher does not provide this output. Run:
+
+```
+ros2 run ucsd_robocar_nav2_pkg field_grid_mapper --ros-args \
+  -p odom_topic:=/odom \
+  -p mapping_mode:=spatial \
+  -p detection_topic:=/walle/spatial_detections
+```
+
+Spatial detections must already use the odometry frame, or have a complete TF
+chain from the detection frame into that frame at capture time. This includes
+the camera extrinsic calibration and moving robot pose; the VESC configuration
+currently sets `publish_tf: false`. Missing transforms cause a detection to be
+skipped, never placed at the robot's position.
+
+In both modes, `pose_tolerance` (default 0.25 seconds) bounds detection/odometry
+alignment; `max_message_age` (default 1.0 second) rejects stale messages. Nearby
+bracketing poses are interpolated; a single nearby pose may be used within the
+tolerance. Stop/reverse motion comes from measured odometry. Frame changes and
+out-of-order odometry are rejected; restart the mapper after resetting odometry
+or looping a bag. Class IDs must match the model: 0 upright cone, 1 fallen cone,
+2 golf ball, as in the camera publisher. For multiple hypotheses for one box,
+only the most confident recognized class above threshold is used. Within a
+cell, fallen cone takes priority over golf ball, then upright cone.
+
+Output is saved under `~/walle_output/` (override with `-p output_dir:=/path`):
+
+- `field_condition_map.csv`: rows descend in y; column labels are x indices.
+  Zero means a visited cell with no accepted detection; blank means unvisited
+  with no accepted detection. Only sampled robot cells count as visited.
+- `field_condition_map.json`: sparse grid, visited cells, actual initial/final
+  odometry position, fixed frame and mapping mode. In spatial mode, a cell may
+  contain a detected object without having been visited by the robot.
+
+Nothing is written without valid odometry. Each output file is replaced
+atomically. A rectangular export exceeding one million cells is omitted while
+the sparse JSON is retained. The two files are not a transactional pair: check
+the terminal for export errors before using an existing CSV after a failed run.
+
+Hardware-free regression checks:
+
+```
+python3 -m unittest discover -s ucsd_robocar_nav2_pkg/test -p 'test_field_grid*.py'
+```
+
+The following section describes the overall project goals; route following,
+obstacle-triggered stopping and return-to-start are not implemented by the mapper.
 _________
 ## Package will accomplish the following: 
 AI based detection on OAK-D camera: train model to identify upright cones, fallen cones, golf ball

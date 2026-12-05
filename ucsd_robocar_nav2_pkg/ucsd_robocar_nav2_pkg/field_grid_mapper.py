@@ -1,339 +1,243 @@
-
 #!/usr/bin/env python3
+"""Build a field map from measured odometry and camera detections."""
 
-import os
 import csv
 import json
-import time
 import math
+import os
+from pathlib import Path
+import tempfile
 
 import rclpy
+from nav_msgs.msg import Odometry
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from vision_msgs.msg import Detection2DArray, Detection3DArray
 
-from sensor_msgs.msg import Imu
-from vision_msgs.msg import Detection2DArray
+from .field_grid_map import FieldGridMap, quaternion_yaw, transform_point
 
 
-# YOLO class IDs from config.json
-# Grid values:
-# 0 = no object / unvisited
-# 1 = upright cone
-# 2 = fallen cone
-# 3 = golf ball
+def stamp_ns(stamp):
+    """Read measurement time without substituting callback arrival time."""
+    return stamp.sec * 1_000_000_000 + stamp.nanosec
 
-CLASS_ID_TO_GRID = {
-    "0": 1,
-    "upright_cone": 1,
-    "1": 2,
-    "fallen_cone": 2,
-    "2": 3,
-    "golf_ball": 3,
-}
 
-# Priority when multiple objects are detected in one cell.
-# Fallen cone > golf ball > upright cone
-PRIORITY = {
-    0: 0,
-    1: 1,
-    3: 2,
-    2: 3,
-}
+def write_atomic(path, writer):
+    """Replace one output file only after its new contents are complete."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w', encoding='utf-8', newline='',
+            dir=path.parent, prefix=f'.{path.name}.', delete=False,
+        ) as stream:
+            temporary = stream.name
+            writer(stream)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 class FieldGridMapper(Node):
+    """ROS adapter for the timestamp-aware field grid."""
 
     def __init__(self):
-        super().__init__("field_grid_mapper")
-
-        # Parameters
-        self.declare_parameter("imu_topic", "/oak/imu/data")
-        self.declare_parameter("detection_topic", "/walle/detections")
-        self.declare_parameter("speed_mps", 0.5)
-        self.declare_parameter("cell_size", 1.0)
-        self.declare_parameter("confidence_threshold", 0.60)
-        self.declare_parameter("gyro_axis", "z")
-        self.declare_parameter("calibration_seconds", 2.0)
-
-        self.imu_topic = self.get_parameter(
-            "imu_topic").value
-
-        self.detection_topic = self.get_parameter(
-            "detection_topic").value
-
-        self.speed = float(self.get_parameter(
-            "speed_mps").value)
-
-        self.cell_size = float(self.get_parameter(
-            "cell_size").value)
-
-        self.confidence_threshold = float(
-            self.get_parameter("confidence_threshold").value
+        super().__init__('field_grid_mapper')
+        defaults = {
+            'odom_topic': '/odom',
+            'detection_topic': '/walle/detections',
+            'mapping_mode': 'observations',
+            'cell_size': 1.0,
+            'confidence_threshold': 0.60,
+            'pose_tolerance': 0.25,
+            'max_message_age': 1.0,
+            'output_dir': '~/walle_output',
+        }
+        for name, default in defaults.items():
+            self.declare_parameter(name, default)
+        params = {name: self.get_parameter(name).value for name in defaults}
+        self.map = FieldGridMap(
+            cell_size=float(params['cell_size']),
+            confidence_threshold=float(params['confidence_threshold']),
+            pose_tolerance=float(params['pose_tolerance']),
+            mapping_mode=params['mapping_mode'],
         )
-
-        self.gyro_axis = self.get_parameter(
-            "gyro_axis").value
-
-        self.calibration_seconds = float(
-            self.get_parameter("calibration_seconds").value
+        max_age = float(params['max_message_age'])
+        if not math.isfinite(max_age) or max_age <= 0:
+            raise ValueError('max_message_age must be finite and positive.')
+        self.max_age_ns = round(max_age * 1e9)
+        self.output_dir = Path(params['output_dir']).expanduser()
+        self.tf_buffer = None
+        self.tf_listener = None
+        self.transform_exception = None
+        # Spatial mode requires measured 3D object centers and TF, never pixels.
+        if self.map.mapping_mode == 'spatial':
+            from tf2_ros import Buffer, TransformException, TransformListener
+            self.tf_buffer = Buffer()
+            self.tf_listener = TransformListener(self.tf_buffer, self)
+            self.transform_exception = TransformException
+            message_type = Detection3DArray
+        else:
+            message_type = Detection2DArray
+            self.get_logger().warning(
+                '2D observation map: cells describe where the robot saw a '
+                'class, not where the object is. Spatial mapping requires '
+                'Detection3DArray plus TF.'
+            )
+        self.odom_sub = self.create_subscription(
+            Odometry, params['odom_topic'], self.odom_callback,
+            qos_profile_sensor_data,
         )
-
-        if self.speed < 0 or self.cell_size <= 0:
-            raise ValueError("Speed must be nonnegative and cell size positive.")
-
-        if self.gyro_axis not in ("x", "y", "z"):
-            raise ValueError("gyro_axis must be x, y, or z.")
-
-        # Initial robot position and heading
-        self.x = 0.0
-        self.y = 0.0
-        self.theta = 0.0
-
-        # Timing
-        self.last_imu_time = None
-        self.calibration_start_time = None
-
-        # Gyroscope bias calibration
-        self.calibration_samples = []
-        self.gyro_bias = 0.0
-        self.calibrated = False
-
-        # Grid starts at origin
-        self.grid = {(0, 0): 0}
-
-        # ROS subscriptions
-        self.imu_sub = self.create_subscription(
-            Imu,
-            self.imu_topic,
-            self.imu_callback,
-            10
-        )
-
         self.detection_sub = self.create_subscription(
-            Detection2DArray,
-            self.detection_topic,
-            self.detection_callback,
-            10
+            message_type, params['detection_topic'], self.detection_callback,
+            qos_profile_sensor_data,
         )
-
         self.get_logger().info(
-            f"Mapper started. IMU: {self.imu_topic}, "
-            f"detections: {self.detection_topic}"
+            f"Mapper started. Odometry: {params['odom_topic']}, "
+            f"detections: {params['detection_topic']}, "
+            f"mode: {self.map.mapping_mode}. Waiting for measured odometry."
         )
 
-        self.get_logger().info(
-            "Keep the car stationary during gyro calibration."
-        )
+    def valid_stamp(self, timestamp):
+        """Reject unstamped, stale or future data in the ROS clock domain."""
+        age = self.get_clock().now().nanoseconds - timestamp
+        # Small future tolerance accommodates clock/scheduling jitter.
+        return timestamp > 0 and -100_000_000 <= age <= self.max_age_ns
 
-    def get_gyro_rate(self, msg):
-        """Get angular velocity from the selected IMU axis."""
+    def odom_callback(self, msg):
+        """Use the measured fixed-frame pose, including stops and reversing."""
+        timestamp = stamp_ns(msg.header.stamp)
+        if not self.valid_stamp(timestamp):
+            self.get_logger().warning('Ignoring stale or unstamped odometry.',
+                                      throttle_duration_sec=5.0)
+            return
+        position = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        try:
+            yaw = quaternion_yaw(q.x, q.y, q.z, q.w)
+        except ValueError:
+            self.get_logger().warning('Ignoring invalid odometry orientation.',
+                                      throttle_duration_sec=5.0)
+            return
+        if not self.map.add_pose(
+            timestamp, msg.header.frame_id, position.x, position.y, yaw,
+        ):
+            self.get_logger().warning(
+                'Ignoring invalid, out-of-order or frame-changing odometry.',
+                throttle_duration_sec=5.0,
+            )
 
-        return float(getattr(
-            msg.angular_velocity,
-            self.gyro_axis
-        ))
+    def object_position(self, detection, array_header, timestamp):
+        """Transform a measured 3D box center at its measurement timestamp."""
+        source = detection.header.frame_id or array_header.frame_id
+        if not source:
+            raise ValueError('3D detection has no coordinate frame.')
+        point = detection.bbox.center.position
+        xyz = (point.x, point.y, point.z)
+        if not all(math.isfinite(v) for v in xyz):
+            raise ValueError('3D detection center must be finite.')
+        if source == self.map.frame_id:
+            return xyz[:2]
+        transform = self.tf_buffer.lookup_transform(
+            self.map.frame_id, source, Time(nanoseconds=timestamp),
+        ).transform
+        t, q = transform.translation, transform.rotation
+        return transform_point(
+            xyz, (t.x, t.y, t.z), (q.x, q.y, q.z, q.w),
+        )[:2]
 
-    def imu_callback(self, msg):
-
-        now = time.monotonic()
-        angular_rate = self.get_gyro_rate(msg)
-
-        # Calibrate gyro bias while stationary
-        if not self.calibrated:
-
-            if self.calibration_start_time is None:
-                self.calibration_start_time = now
-                self.get_logger().info(
-                    "Starting gyro calibration. Keep the car stationary."
-                )
-
-            if now - self.calibration_start_time < self.calibration_seconds:
-                self.calibration_samples.append(angular_rate)
-                return
-
-            if not self.calibration_samples:
+    def detection_callback(self, msg):
+        """Associate detections with a nearby pose at camera message time."""
+        for detection in msg.detections:
+            timestamp = stamp_ns(detection.header.stamp) or stamp_ns(msg.header.stamp)
+            if not self.valid_stamp(timestamp) or self.map.pose_at(timestamp) is None:
                 self.get_logger().warning(
-                    "No IMU samples collected during calibration."
+                    'Skipping detection: missing fresh, time-aligned odometry '
+                    'or invalid camera timestamp.', throttle_duration_sec=5.0,
                 )
-                return
+                continue
+            results = [
+                (r.hypothesis.class_id, float(r.hypothesis.score))
+                for r in detection.results
+            ]
+            if self.map.best_class(results) is None:
+                continue
+            xy = None
+            if self.map.mapping_mode == 'spatial':
+                try:
+                    xy = self.object_position(detection, msg.header, timestamp)
+                except (ValueError, self.transform_exception) as error:
+                    self.get_logger().warning(
+                        f'Skipping unlocalized detection: {error}',
+                        throttle_duration_sec=5.0,
+                    )
+                    continue
+            self.map.record(timestamp, results, object_xy=xy)
 
-            self.gyro_bias = sum(
-                self.calibration_samples
-            ) / len(self.calibration_samples)
-
-            self.calibrated = True
-            self.last_imu_time = now
-
-            self.get_logger().info(
-                f"Gyro calibration complete. "
-                f"Bias: {self.gyro_bias:.5f} rad/s"
+    def save_map(self):
+        """Save sparse JSON and a rectangular CSV without inventing visits."""
+        if not self.map.grid:
+            self.get_logger().warning('No valid odometry; no map was written.')
+            return
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        json_path = self.output_dir / 'field_condition_map.json'
+        csv_path = self.output_dir / 'field_condition_map.csv'
+        write_atomic(json_path, lambda stream: json.dump(
+            self.map.metadata(), stream, indent=4, allow_nan=False,
+        ))
+        min_col = min(c for c, _ in self.map.grid)
+        max_col = max(c for c, _ in self.map.grid)
+        min_row = min(r for _, r in self.map.grid)
+        max_row = max(r for _, r in self.map.grid)
+        # A bad localization jump must not allocate an enormous dense CSV.
+        if (max_col - min_col + 1) * (max_row - min_row + 1) > 1_000_000:
+            self.get_logger().warning(
+                f'Map too large for dense CSV; sparse JSON saved: {json_path}'
             )
             return
 
-        # Calculate elapsed time
-        dt = now - self.last_imu_time
-        self.last_imu_time = now
-
-        if dt <= 0 or dt > 1.0:
-            return
-
-        # Correct gyro bias
-        yaw_rate = angular_rate - self.gyro_bias
-
-        # Integrate heading
-        self.theta += yaw_rate * dt
-
-        # Integrate position assuming constant forward speed
-        self.x += self.speed * math.cos(self.theta) * dt
-        self.y += self.speed * math.sin(self.theta) * dt
-
-        # Record the current cell
-        cell = self.get_current_cell()
-        self.grid.setdefault(cell, 0)
-
-    def get_current_cell(self):
-        """Convert estimated position into grid coordinates."""
-
-        col = math.floor(self.x / self.cell_size)
-        row = math.floor(self.y / self.cell_size)
-
-        return (col, row)
-
-    def detection_callback(self, msg):
-
-        if not self.calibrated:
-            return
-
-        cell = self.get_current_cell()
-
-        for detection in msg.detections:
-
-            for result in detection.results:
-
-                class_id = str(
-                    result.hypothesis.class_id
-                )
-
-                confidence = float(
-                    result.hypothesis.score
-                )
-
-                if confidence < self.confidence_threshold:
-                    continue
-
-                grid_value = CLASS_ID_TO_GRID.get(class_id)
-
-                if grid_value is None:
-                    self.get_logger().warning(
-                        f"Unknown YOLO class ID: {class_id}"
-                    )
-                    continue
-
-                previous_value = self.grid.get(cell, 0)
-
-                # Preserve the higher-priority detection
-                if PRIORITY[grid_value] > PRIORITY[previous_value]:
-                    self.grid[cell] = grid_value
-
-                self.get_logger().info(
-                    f"Detected {class_id}, "
-                    f"confidence={confidence:.2f}, "
-                    f"cell={cell}, "
-                    f"grid value={self.grid[cell]}"
-                )
-
-    def save_map(self):
-
-        output_dir = os.path.expanduser("~/walle_output")
-        os.makedirs(output_dir, exist_ok=True)
-
-        csv_path = os.path.join(
-            output_dir, "field_condition_map.csv"
-        )
-
-        json_path = os.path.join(
-            output_dir, "field_condition_map.json"
-        )
-
-        if not self.grid:
-            self.get_logger().warning("Grid is empty.")
-            return
-
-        min_col = min(c for c, r in self.grid)
-        max_col = max(c for c, r in self.grid)
-        min_row = min(r for c, r in self.grid)
-        max_row = max(r for c, r in self.grid)
-
-        # Save rectangular CSV grid
-        with open(csv_path, "w", newline="") as f:
-
-            writer = csv.writer(f)
-
-            writer.writerow([
-                "row/y",
-                *range(min_col, max_col + 1)
-            ])
-
+        def write_csv(stream):
+            writer = csv.writer(stream)
+            writer.writerow(['row/y', *range(min_col, max_col + 1)])
             for row in range(max_row, min_row - 1, -1):
-
-                values = [
-                    self.grid.get((col, row), 0)
+                writer.writerow([row, *[
+                    self.map.grid.get((col, row), '')
                     for col in range(min_col, max_col + 1)
-                ]
+                ]])
 
-                writer.writerow([row, *values])
-
-        # Save JSON with position and metadata
-        output = {
-            "cell_size_m": self.cell_size,
-            "initial_position": [0.0, 0.0],
-            "final_position": [self.x, self.y],
-            "final_heading_rad": self.theta,
-            "grid": {
-                f"{col},{row}": value
-                for (col, row), value in self.grid.items()
-            },
-            "class_values": {
-                "0": "no object / unvisited",
-                "1": "upright_cone",
-                "2": "fallen_cone",
-                "3": "golf_ball"
-            }
-        }
-
-        with open(json_path, "w") as f:
-            json.dump(output, f, indent=4)
-
-        self.get_logger().info(
-            f"Saved CSV: {csv_path}"
-        )
-
-        self.get_logger().info(
-            f"Saved JSON: {json_path}"
-        )
+        write_atomic(csv_path, write_csv)
+        self.get_logger().info(f'Saved map: {csv_path} and {json_path}')
 
     def destroy_node(self):
-        self.save_map()
-        super().destroy_node()
+        """Release ROS resources even if map export fails."""
+        try:
+            self.save_map()
+        finally:
+            return_value = super().destroy_node()
+        return return_value
 
 
 def main(args=None):
-
+    """Run the mapper and save the map on Ctrl+C or ROS shutdown."""
     rclpy.init(args=args)
-
-    node = FieldGridMapper()
-
+    node = None
     try:
+        node = FieldGridMapper()
         rclpy.spin(node)
-
     except KeyboardInterrupt:
-        node.get_logger().info("Stopping WALLE mapper.")
-
+        pass
+    except ExternalShutdownException:
+        pass
     finally:
-        node.destroy_node()
+        try:
+            if node is not None:
+                node.destroy_node()
+        finally:
+            if rclpy.ok():
+                rclpy.shutdown()
 
-        if rclpy.ok():
-            rclpy.shutdown()
 
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
